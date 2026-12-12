@@ -45,7 +45,23 @@ namespace CdvPurchase {
     /**
      * Current release number of the plugin.
      */
-    export const PLUGIN_VERSION = '3.3.3';
+    export const PLUGIN_VERSION = '3.3.4';
+
+    /**
+     * Returns the HTTP headers to send with a validation or restore request.
+     *
+     * Called right before every request, so values like auth tokens stay fresh.
+     * May return a Promise (e.g. to refresh a token first).
+     */
+    export type RequestHeadersFunction = () => Record<string, string> | undefined | Promise<Record<string, string> | undefined>;
+
+    /**
+     * Normalize the `headers` entry of the production/sandbox options.
+     * A function is used as-is; a plain object is wrapped (it will not refresh).
+     */
+    function toRequestHeadersFunction(headers: RequestHeadersFunction | Record<string, string>): RequestHeadersFunction {
+        return typeof headers === 'function' ? headers : () => headers;
+    }
 
     /**
      * Entry class of the plugin.
@@ -203,6 +219,40 @@ namespace CdvPurchase {
          */
         public restoreUrl: string | undefined;
 
+        /**
+         * Function returning the HTTP headers to send with every validation and restore request.
+         *
+         * It is called right before each request, so the headers are always fresh
+         * (e.g. a current `Authorization: Bearer <token>`). It may return a Promise.
+         *
+         * Set automatically during `initialize()` from the `headers` entry of the
+         * `production` / `sandbox` options, or assign it directly.
+         *
+         * @example
+         * CdvPurchase.store.requestHeaders = () => ({ Authorization: 'Bearer ' + app.user.getToken() });
+         */
+        public requestHeaders: RequestHeadersFunction | undefined;
+
+        /**
+         * Call {@link Store.requestHeaders} and return its headers.
+         *
+         * Returns undefined when no function is set, or when it fails (logged as a warning):
+         * the request is then sent without those headers, so the server can reject it.
+         *
+         * @internal
+         */
+        async resolveRequestHeaders(): Promise<Record<string, string> | undefined> {
+            if (!this.requestHeaders) return undefined;
+            try {
+                const headers = await this.requestHeaders();
+                return headers ?? undefined;
+            }
+            catch (err) {
+                this.log.warn('requestHeaders() failed, sending the request without them: ' + ((err as Error)?.message ?? err));
+                return undefined;
+            }
+        }
+
         /** List of callbacks for the "ready" events */
         private _readyCallbacks = new Internal.ReadyCallbacks(this.log);
 
@@ -269,6 +319,7 @@ namespace CdvPurchase {
             this._validator = new Internal.Validator({
                 adapters: this.adapters,
                 getApplicationUsername: this.getApplicationUsername.bind(this),
+                getRequestHeaders: () => store.resolveRequestHeaders(),
                 get localReceipts() { return store.localReceipts; },
                 get validator() { return store.validator; },
                 get validator_privacy_policy() { return store.validator_privacy_policy; },
@@ -828,7 +879,8 @@ namespace CdvPurchase {
          * set during `initialize()` from platform options (e.g. `options.production.apple.restore`).
          *
          * @param options.userId           The current user's ID.
-         * @param options.headers          Optional extra headers for the fetch request.
+         * @param options.headers          Optional extra headers for the fetch request. Merged over the
+         *                                 headers from {@link Store.requestHeaders} (these win).
          * @param options.onStart          Called when the restore process begins.
          * @param options.onSuccess        Called with the server response on success.
          * @param options.onError          Called with an error message string on failure.
@@ -920,7 +972,10 @@ namespace CdvPurchase {
             try {
                 const resp = await fetch(this.restoreUrl!, {
                     method: 'POST',
-                    headers: Object.assign({ 'Content-Type': 'application/json' }, options.headers || {}),
+                    headers: Object.assign(
+                        { 'Content-Type': 'application/json' },
+                        (await this.resolveRequestHeaders()) || {},
+                        options.headers || {}),
                     body: JSON.stringify(body),
                 });
                 const result = await resp.json();
@@ -1139,14 +1194,14 @@ namespace CdvPurchase {
          * passed to initialize().
          *
          * Each PlatformWithOptions entry may include `production` and/or `sandbox`
-         * keys with `{ validator: string, restore?: string }`.
+         * keys with `{ validator: string, restore?: string, headers?: RequestHeadersFunction }`.
          *
          * Supports both flat and nested structures:
          * - Flat:   `options.production.validator`
          * - Nested: `options.production.apple.validator` / `options.production.google.validator`
          *
          * The method picks the one matching the detected environment (and platform
-         * for nested) and sets `store.validator` and `store.restoreUrl`.
+         * for nested) and sets `store.validator`, `store.restoreUrl` and `store.requestHeaders`.
          *
          * In sandbox mode, `minTimeBetweenUpdates` is also set to 0.
          *
@@ -1172,6 +1227,10 @@ namespace CdvPurchase {
                         this.restoreUrl = nested.restore;
                         this.log.info('restoreUrl set from options.' + env + '.' + platformKey + '.restore: ' + this.restoreUrl);
                     }
+                    if (nested.headers) {
+                        this.requestHeaders = toRequestHeadersFunction(nested.headers);
+                        this.log.info('requestHeaders set from options.' + env + '.' + platformKey + '.headers');
+                    }
                 }
 
                 // Flat structure fallback (e.g. options.production.validator)
@@ -1182,6 +1241,10 @@ namespace CdvPurchase {
                 if (!this.restoreUrl && envOpts.restore) {
                     this.restoreUrl = envOpts.restore;
                     this.log.info('restoreUrl set from options.' + env + '.restore: ' + this.restoreUrl);
+                }
+                if (!this.requestHeaders && envOpts.headers) {
+                    this.requestHeaders = toRequestHeadersFunction(envOpts.headers);
+                    this.log.info('requestHeaders set from options.' + env + '.headers');
                 }
             }
             if (env === 'sandbox') {

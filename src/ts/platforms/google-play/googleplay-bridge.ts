@@ -59,8 +59,8 @@ namespace CdvPurchase {
             /**
              * Obfuscated user account identifier
              *
-             * Default to store.applicationUsername (the UUID from userIdToUUID).
-             * Passed as-is to Google's setObfuscatedAccountId (max 64 chars).
+             * Defaults to store.applicationUsername (the UUID from userIdToUUID),
+             * passed as-is to Google's setObfuscatedAccountId (max 64 chars).
              */
             accountId?: string;
 
@@ -93,11 +93,20 @@ namespace CdvPurchase {
                 showLog?: boolean;
                 onPurchaseConsumed?: (purchase: Purchase) => void;
                 onPurchasesUpdated?: (purchases: Purchase[]) => void;
-                onSetPurchases?: (purchases: Purchase[]) => void;
+                /**
+                 * Full purchase inventory refreshed.
+                 *
+                 * When the query for one product type failed, `failedProductTypes` lists it:
+                 * purchases of that type are missing from `purchases` but not gone.
+                 */
+                onSetPurchases?: (purchases: Purchase[], failedProductTypes?: QueryProductType[], failureMessage?: string) => void;
                 onPriceChangeConfirmationResult?: (result: "OK" | "UserCanceled" | "UnknownProduct") => void;
             }
 
             export type ErrorCallback = (message: string, code?: ErrorCode) => void;
+
+            /** Google Play product type of a purchase query. */
+            export type QueryProductType = 'inapp' | 'subs';
 
             export interface Purchase {
 
@@ -159,7 +168,7 @@ namespace CdvPurchase {
                 /** String in JSON format that contains details about the purchase order. */
                 receipt: string;
 
-                /** Obfuscated account id specified at purchase - by default md5(applicationUsername) */
+                /** Obfuscated account id specified at purchase - by default store.applicationUsername (UUID) */
                 accountId: string;
 
                 /** Obfuscated profile id specified at purchase - used when a single user can have multiple profiles */
@@ -178,7 +187,7 @@ namespace CdvPurchase {
 
             export type Message = {
                 type: "setPurchases";
-                data: { purchases: Purchase[]; };
+                data: { purchases: Purchase[]; failedProductTypes?: QueryProductType[]; failureMessage?: string; };
             } | {
                 type: "purchasesUpdated";
                 data: { purchases: Purchase[]; }
@@ -190,7 +199,7 @@ namespace CdvPurchase {
                 data: { purchase: Purchase; }
             };
 
-            export class Bridge {
+            export class Bridge implements BridgeInterface {
 
                 options: Options = {};
 
@@ -252,7 +261,7 @@ namespace CdvPurchase {
                         return;
                     }
                     if (msg.type === "setPurchases" && this.options.onSetPurchases) {
-                        this.options.onSetPurchases(msg.data.purchases);
+                        this.options.onSetPurchases(msg.data.purchases, msg.data.failedProductTypes, msg.data.failureMessage);
                     }
                     if (msg.type === "purchasesUpdated" && this.options.onPurchasesUpdated) {
                         this.options.onPurchasesUpdated(msg.data.purchases);
@@ -326,6 +335,13 @@ namespace CdvPurchase {
                     return window.cordova.exec(function () { }, function () { }, "InAppBillingPlugin", "manageBilling", []);
                 }
 
+                getStorefront(success: (countryCode: string) => void, fail: ErrorCallback) {
+                    if (this.options.showLog) {
+                        log('getStorefront()');
+                    }
+                    return window.cordova.exec(success, errorCb(fail), "InAppBillingPlugin", "getStorefront", []);
+                }
+
                 launchPriceChangeConfirmationFlow(productId: string) {
                     return window.cordova.exec(function () { }, function () { }, "InAppBillingPlugin", "launchPriceChangeConfirmationFlow", [productId]);
                 }
@@ -360,11 +376,7 @@ namespace CdvPurchase {
             }
 
             function extendAdditionalData(ad?: CdvPurchase.AdditionalData): AdditionalData {
-                const additionalData: AdditionalData = ensureObject(ad?.googlePlay);
-                if (!additionalData.accountId && ad?.applicationUsername) {
-                    additionalData.accountId = ad.applicationUsername;
-                }
-                return additionalData;
+                return ensureObject(ad?.googlePlay);
             }
         }
     }

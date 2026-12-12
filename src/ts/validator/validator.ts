@@ -44,6 +44,8 @@ namespace CdvPurchase {
             adapters: Adapters;
             validator_privacy_policy: PrivacyPolicyItem | PrivacyPolicyItem[] | undefined;
             getApplicationUsername(): string | undefined;
+            /** Resolve the dynamic request headers (see {@link Store.requestHeaders}), called on every validation request. */
+            getRequestHeaders?(): Promise<Record<string, string> | undefined>;
             verifiedCallbacks: Callbacks<VerifiedReceipt>;
             unverifiedCallbacks: Callbacks<UnverifiedReceipt>;
             finish(receipt:VerifiedReceipt): Promise<void>;
@@ -180,18 +182,37 @@ namespace CdvPurchase {
                 const body = await this.buildRequestBody(receipt);
                 if (!body) {
                     this.incrResponsesCounter();
+                    // Google Play only: don't fail silently, the app would wait forever for "verified" or "unverified"
+                    // (upstream 13.20, #1758). Other platforms keep the original silent behavior: on iOS the
+                    // pseudo receipt (purchases in progress) intentionally has no validation body.
+                    if (receipt.platform === Platform.GOOGLE_PLAY) {
+                        const message = 'Cannot build the receipt validation request, no request sent to the validator.';
+                        this.log.warn(`${message} Receipt: ${receipt.platform} ${receipt.transactions[0]?.products[0]?.id ?? ''}`);
+                        this.controller.unverifiedCallbacks.trigger({ receipt, payload: {
+                            ok: false,
+                            code: ErrorCode.VERIFICATION_FAILED,
+                            message,
+                        } }, 'no_request_body');
+                    }
                     return;
                 }
 
                 if (typeof this.controller.validator === 'function')
                     return this.runValidatorFunction(this.controller.validator, receipt, body, callback);
 
-                const target: Validator.Target = typeof this.controller.validator === 'string'
+                const configuredTarget: Validator.Target = typeof this.controller.validator === 'string'
                     ? {
                         url: this.controller.validator,
                         timeout: 20000, // validation request will timeout after 20 seconds by default
                     }
                     : this.controller.validator;
+
+                // Fresh headers on every request (e.g. Authorization: Bearer <token>).
+                // Never mutate the configured target: it may be the app's own store.validator object.
+                const dynamicHeaders = await this.controller.getRequestHeaders?.();
+                const target: Validator.Target = dynamicHeaders
+                    ? { ...configuredTarget, headers: { ...(configuredTarget.headers ?? {}), ...dynamicHeaders } }
+                    : configuredTarget;
 
                 return this.runValidatorRequest(target, receipt, body, callback);
             }

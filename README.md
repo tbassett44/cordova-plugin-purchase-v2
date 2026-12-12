@@ -299,10 +299,13 @@ store.initialize([{
 
     // Environment-specific options (auto-selected on init)
     production: {
-      validator: 'https://your-server.com/iap/validate/apple'
+      validator: 'https://your-server.com/iap/validate/apple',
+      // Called before every validation and restore request, so tokens stay fresh
+      headers: () => ({ Authorization: 'Bearer ' + getAuthToken() })
     },
     sandbox: {
-      validator: 'https://your-server.com/iap_sandbox/validate/apple'
+      validator: 'https://your-server.com/iap_sandbox/validate/apple',
+      headers: () => ({ Authorization: 'Bearer ' + getAuthToken() })
     }
   }
 }]);
@@ -313,8 +316,9 @@ store.initialize([{
 | `needAppReceipt` | `boolean` | `true` | Set to `false` to skip loading the legacy App Store receipt. Recommended when using StoreKit 2 JWS-only validation, which avoids an unnecessary disk read at startup. |
 | `autoFinish` | `boolean` | `false` | Automatically finish all transactions as soon as they are approved. Use only in development when you want to clear a backlogged transaction queue. |
 | `debug` | `boolean` | `false` | Enable verbose native Swift logging. When `true`, every internal `log()` call in the Swift plugin layer is printed to the Xcode console. Useful during development to trace subscription status checks, StoreKit 2 entitlement lookups, and upgrade/downgrade detection without changing `store.verbosity` globally. |
-| `production` | `object` | — | Object with `{ validator: string, restore: string }`. Used when the app is running in a production environment. |
-| `sandbox` | `object` | — | Object with `{ validator: string, restore: string }`. Used when the app is running in a sandbox (debug) environment. |
+| `production` | `object` | — | Object with `{ validator: string, restore: string, headers?: function }`. Used when the app is running in a production environment. |
+| `sandbox` | `object` | — | Object with `{ validator: string, restore: string, headers?: function }`. Used when the app is running in a sandbox (debug) environment. |
+| `headers` | `function` | — | Inside `production`/`sandbox` (or their `apple`/`google` blocks, which take precedence). Returns the HTTP headers to send, e.g. `() => ({ Authorization: 'Bearer ' + token })`. Called right before every validation and `restoreAndSync()` request, so the values are always fresh; may return a Promise. Assigned to `store.requestHeaders` on init. If it throws, the request is sent without those headers. Merged over a static `validator.headers`; `restoreAndSync({ headers })` overrides it per call. |
 | `restore` | `string` | — | URL of the server restore endpoint (e.g. `https://your-server.com/iap/restore/apple`). Set at the top-level or inside `production`/`sandbox` blocks. Automatically assigned to `store.restoreUrl` on init. |
 
 > **Tip:** `debug: true` is equivalent to setting `store.verbosity = CdvPurchase.LogLevel.DEBUG` but scoped only to the native layer — JS-level log volume stays unchanged.

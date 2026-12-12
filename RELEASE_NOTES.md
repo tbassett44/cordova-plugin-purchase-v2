@@ -1,5 +1,29 @@
 # Release Notes - Cordova Plugin Purchase
 
+## cordova-plugin-purchase-v2
+
+### 3.3.4 - Android fixes ported from upstream 13.20.1
+
+Native plugin (`PurchasePlugin.java`, `Constants.java`) synced with upstream j3k0/cordova-plugin-purchase 13.20.1, plus the matching Google Play TypeScript changes:
+
+- Upgrade Google Play Billing Library 8.3.0 -> 9.0.0 (adds `androidx.core:core:1.9.0`).
+- New `STORE_BLOCKED` error when the Play Store is blocked on the device.
+- Fix crash serializing purchases with null `AccountIdentifiers` (e.g. promo code redemptions).
+- End the previous `BillingClient` on re-init (leak on page reload).
+- Answer purchase, consume, acknowledge and query calls when reconnecting to the billing service fails (calls no longer hang).
+- Keep purchases of the other product type when only the INAPP or SUBS query fails, and reconcile receipts only from complete inventories.
+- Re-validate the activity and `BillingClient` right before launching the billing flow.
+- Retry a failed Google Play setup instead of returning the pending initialization.
+- Validate and finish purchases of products Google Play didn't return; fire `unverified` instead of failing silently when no validation request can be built (Google Play receipts only; iOS stays silent as in 3.3.3).
+- Fix price macros returning zeros for multi-offer in-app products.
+- Local receipts (Google Play only): pick the newest dated transaction for a product, and `canPurchase` returns false for pending or owned purchases. iOS and other platforms keep the 3.3.3 rules.
+
+New: `headers` entry in the `production` / `sandbox` options (or their `apple` / `google` blocks): a function returning the HTTP headers for validation and `restoreAndSync()` requests, called before every request so tokens stay fresh (e.g. `Authorization: Bearer <token>`). Exposed as `store.requestHeaders`.
+
+iOS: no behavior change from 3.3.3 apart from the opt-in `headers` option.
+
+Kept fork behavior: `googlePlay.accountId` defaults to `applicationUsername` as-is (not hashed). Not ported: Capacitor bridges, `store.obfuscator`, `getStorefront()` JS API (the native action is present but unused).
+
 ## 13.13
 
 ### 13.13.1

@@ -66,6 +66,8 @@ declare namespace CdvPurchase {
         INVALID_SIGNATURE,
         /** Error: Parameters are missing in a payment discount. */
         MISSING_OFFER_PARAMS,
+        /** Error: The store is blocked (e.g. Google Play blocking purchases). */
+        STORE_BLOCKED,
         /**
          * Server code used when a subscription expired.
          *
@@ -348,6 +350,8 @@ declare namespace CdvPurchase {
             adapters: Adapters;
             validator_privacy_policy: PrivacyPolicyItem | PrivacyPolicyItem[] | undefined;
             getApplicationUsername(): string | undefined;
+            /** Resolve the dynamic request headers (see {@link Store.requestHeaders}), called on every validation request. */
+            getRequestHeaders?(): Promise<Record<string, string> | undefined>;
             verifiedCallbacks: Callbacks<VerifiedReceipt>;
             unverifiedCallbacks: Callbacks<UnverifiedReceipt>;
             finish(receipt: VerifiedReceipt): Promise<void>;
@@ -817,7 +821,14 @@ declare namespace CdvPurchase {
     /**
      * Current release number of the plugin.
      */
-    const PLUGIN_VERSION = "3.3.3";
+    const PLUGIN_VERSION = "3.3.4";
+    /**
+     * Returns the HTTP headers to send with a validation or restore request.
+     *
+     * Called right before every request, so values like auth tokens stay fresh.
+     * May return a Promise (e.g. to refresh a token first).
+     */
+    type RequestHeadersFunction = () => Record<string, string> | undefined | Promise<Record<string, string> | undefined>;
     /**
      * Entry class of the plugin.
      */
@@ -945,6 +956,28 @@ declare namespace CdvPurchase {
          * Used by {@link Store.restoreAndSync}.
          */
         restoreUrl: string | undefined;
+        /**
+         * Function returning the HTTP headers to send with every validation and restore request.
+         *
+         * It is called right before each request, so the headers are always fresh
+         * (e.g. a current `Authorization: Bearer <token>`). It may return a Promise.
+         *
+         * Set automatically during `initialize()` from the `headers` entry of the
+         * `production` / `sandbox` options, or assign it directly.
+         *
+         * @example
+         * CdvPurchase.store.requestHeaders = () => ({ Authorization: 'Bearer ' + app.user.getToken() });
+         */
+        requestHeaders: RequestHeadersFunction | undefined;
+        /**
+         * Call {@link Store.requestHeaders} and return its headers.
+         *
+         * Returns undefined when no function is set, or when it fails (logged as a warning):
+         * the request is then sent without those headers, so the server can reject it.
+         *
+         * @internal
+         */
+        resolveRequestHeaders(): Promise<Record<string, string> | undefined>;
         /** List of callbacks for the "ready" events */
         private _readyCallbacks;
         /** Listens to adapters */
@@ -1198,7 +1231,8 @@ declare namespace CdvPurchase {
          * set during `initialize()` from platform options (e.g. `options.production.apple.restore`).
          *
          * @param options.userId           The current user's ID.
-         * @param options.headers          Optional extra headers for the fetch request.
+         * @param options.headers          Optional extra headers for the fetch request. Merged over the
+         *                                 headers from {@link Store.requestHeaders} (these win).
          * @param options.onStart          Called when the restore process begins.
          * @param options.onSuccess        Called with the server response on success.
          * @param options.onError          Called with an error message string on failure.
@@ -1311,14 +1345,14 @@ declare namespace CdvPurchase {
          * passed to initialize().
          *
          * Each PlatformWithOptions entry may include `production` and/or `sandbox`
-         * keys with `{ validator: string, restore?: string }`.
+         * keys with `{ validator: string, restore?: string, headers?: RequestHeadersFunction }`.
          *
          * Supports both flat and nested structures:
          * - Flat:   `options.production.validator`
          * - Nested: `options.production.apple.validator` / `options.production.google.validator`
          *
          * The method picks the one matching the detected environment (and platform
-         * for nested) and sets `store.validator` and `store.restoreUrl`.
+         * for nested) and sets `store.validator`, `store.restoreUrl` and `store.requestHeaders`.
          *
          * In sandbox mode, `minTimeBetweenUpdates` is also set to 0.
          *
@@ -2030,6 +2064,16 @@ declare namespace CdvPurchase {
                 id: string;
                 platform?: Platform;
             }): Transaction | undefined;
+            /**
+             * Find the transaction for a product, and the platform of the receipt it comes from.
+             *
+             * Google Play transactions use the upstream 13.20 selection (newest known purchase date).
+             * Every other platform keeps the original cordova-plugin-purchase-v2 3.3.3 selection
+             * unchanged (iOS has been running on it in production).
+             */
+            private static findWithPlatform;
+            /** Google Play: select the newer known date; preserve existing ordering when either date is missing. */
+            private static isNewerGooglePlay;
             /** Return true if a product is owned */
             static isOwned(localReceipts: Receipt[], product?: {
                 id: string;
@@ -4502,7 +4546,7 @@ declare namespace CdvPurchase {
             get receipts(): Receipt[];
             private _receipts;
             /** The GooglePlay bridge */
-            bridge: Bridge.Bridge;
+            bridge: Bridge.BridgeInterface;
             /** Prevent double initialization */
             initialized: boolean;
             /** Used to retry failed commands */
@@ -4543,14 +4587,19 @@ declare namespace CdvPurchase {
              */
             private scheduleRefreshesForSubscriptions;
             /**
-             * Called when the platform reports some purchases
+             * Called when the platform refreshes the purchase inventory
+             *
+             * @param failedProductTypes - Product types whose query failed: their purchases are unknown, not removed.
+             * @param failureMessage - Why those queries failed.
              */
-            onSetPurchases(purchases: Bridge.Purchase[]): void;
+            onSetPurchases(purchases: Bridge.Purchase[], failedProductTypes?: Bridge.QueryProductType[], failureMessage?: string): void;
+            /** True if the receipt's product type was loaded, i.e. isn't one of the failed types. */
+            private wasQueried;
             /**
              * Called when the platform reports updates for some purchases
              *
-             * Notice that purchases can be removed from the array, we should handle that so they stop
-             * being "owned" by the user.
+             * Live billing events can contain only the changed purchases, so an omitted
+             * purchase does not indicate removal.
              */
             onPurchasesUpdated(purchases: Bridge.Purchase[]): void;
             onPriceChangeConfirmationResult(result: "OK" | "UserCanceled" | "UnknownProduct"): void;
@@ -4568,6 +4617,11 @@ declare namespace CdvPurchase {
              */
             findOldPurchaseToken(productId: string, productGroup?: string): string | undefined;
             /**
+             * Type of a product, from the products loaded from Google Play or, when Google Play
+             * didn't return it (e.g. an inactive legacy product), from its registration.
+             */
+            private productType;
+            /**
              * Prepare for receipt validation
              */
             receiptValidationBody(receipt: Receipt): Promise<Validator.Request.Body | undefined>;
@@ -4575,8 +4629,35 @@ declare namespace CdvPurchase {
             requestPayment(payment: PaymentRequest, additionalData?: CdvPurchase.AdditionalData): Promise<IError | Transaction | undefined>;
             manageSubscriptions(): Promise<IError | undefined>;
             manageBilling(): Promise<IError | undefined>;
+            getStorefront(): Promise<string | undefined>;
             checkSupport(functionality: PlatformFunctionality): boolean;
             restorePurchases(): Promise<IError | undefined>;
+        }
+    }
+}
+declare namespace CdvPurchase {
+    namespace GooglePlay {
+        namespace Bridge {
+            /**
+             * Shared interface for Google Play bridge implementations.
+             * Both Cordova and Capacitor bridges implement this interface.
+             * The adapter programs against this interface, not a concrete class.
+             */
+            interface BridgeInterface {
+                options: Options;
+                init(success: () => void, fail: ErrorCallback, options: Options): void;
+                load(success: () => void, fail: ErrorCallback, skus: string[], inAppSkus: string[], subsSkus: string[]): void;
+                getPurchases(success: () => void, fail: ErrorCallback): void;
+                buy(success: () => void, fail: ErrorCallback, productId: string, additionalData: CdvPurchase.AdditionalData): void;
+                subscribe(success: () => void, fail: ErrorCallback, productId: string, additionalData: CdvPurchase.AdditionalData): void;
+                consumePurchase(success: () => void, fail: ErrorCallback, purchaseToken: string): void;
+                acknowledgePurchase(success: () => void, fail: ErrorCallback, purchaseToken: string): void;
+                getAvailableProducts(inAppSkus: string[], subsSkus: string[], success: (validProducts: (InAppProduct | Subscription)[]) => void, fail: ErrorCallback): void;
+                manageSubscriptions(): void;
+                manageBilling(): void;
+                launchPriceChangeConfirmationFlow(productId: string): void;
+                getStorefront(success: (countryCode: string) => void, fail: ErrorCallback): void;
+            }
         }
     }
 }
@@ -4695,8 +4776,8 @@ declare namespace CdvPurchase {
             /**
              * Obfuscated user account identifier
              *
-             * Default to store.applicationUsername (the UUID from userIdToUUID).
-             * Passed as-is to Google's setObfuscatedAccountId (max 64 chars).
+             * Defaults to store.applicationUsername (the UUID from userIdToUUID),
+             * passed as-is to Google's setObfuscatedAccountId (max 64 chars).
              */
             accountId?: string;
             /**
@@ -4720,10 +4801,18 @@ declare namespace CdvPurchase {
                 showLog?: boolean;
                 onPurchaseConsumed?: (purchase: Purchase) => void;
                 onPurchasesUpdated?: (purchases: Purchase[]) => void;
-                onSetPurchases?: (purchases: Purchase[]) => void;
+                /**
+                 * Full purchase inventory refreshed.
+                 *
+                 * When the query for one product type failed, `failedProductTypes` lists it:
+                 * purchases of that type are missing from `purchases` but not gone.
+                 */
+                onSetPurchases?: (purchases: Purchase[], failedProductTypes?: QueryProductType[], failureMessage?: string) => void;
                 onPriceChangeConfirmationResult?: (result: "OK" | "UserCanceled" | "UnknownProduct") => void;
             }
             type ErrorCallback = (message: string, code?: ErrorCode) => void;
+            /** Google Play product type of a purchase query. */
+            type QueryProductType = 'inapp' | 'subs';
             interface Purchase {
                 /** Unique order identifier for the transaction.  (like GPA.XXXX-XXXX-XXXX-XXXXX) */
                 orderId?: string;
@@ -4768,7 +4857,7 @@ declare namespace CdvPurchase {
                 signature: string;
                 /** String in JSON format that contains details about the purchase order. */
                 receipt: string;
-                /** Obfuscated account id specified at purchase - by default md5(applicationUsername) */
+                /** Obfuscated account id specified at purchase - by default store.applicationUsername (UUID) */
                 accountId: string;
                 /** Obfuscated profile id specified at purchase - used when a single user can have multiple profiles */
                 profileId: string;
@@ -4784,6 +4873,8 @@ declare namespace CdvPurchase {
                 type: "setPurchases";
                 data: {
                     purchases: Purchase[];
+                    failedProductTypes?: QueryProductType[];
+                    failureMessage?: string;
                 };
             } | {
                 type: "purchasesUpdated";
@@ -4801,7 +4892,7 @@ declare namespace CdvPurchase {
                     purchase: Purchase;
                 };
             };
-            class Bridge {
+            class Bridge implements BridgeInterface {
                 options: Options;
                 init(success: () => void, fail: ErrorCallback, options: Options): void;
                 load(success: () => void, fail: ErrorCallback, skus: string[], inAppSkus: string[], subsSkus: string[]): void;
@@ -4814,6 +4905,7 @@ declare namespace CdvPurchase {
                 getAvailableProducts(inAppSkus: string[], subsSkus: string[], success: (validProducts: (InAppProduct | Subscription)[]) => void, fail: ErrorCallback): void;
                 manageSubscriptions(): void;
                 manageBilling(): void;
+                getStorefront(success: (countryCode: string) => void, fail: ErrorCallback): void;
                 launchPriceChangeConfirmationFlow(productId: string): void;
             }
         }
@@ -4825,6 +4917,13 @@ declare namespace CdvPurchase {
         }
         class InAppOffer extends CdvPurchase.Offer {
             type: string;
+            token?: string;
+            constructor(options: {
+                id: string;
+                product: GProduct;
+                pricingPhases: PricingPhase[];
+                token?: string;
+            }, decorator: Internal.OfferDecorator);
         }
         class SubscriptionOffer extends CdvPurchase.Offer {
             type: string;

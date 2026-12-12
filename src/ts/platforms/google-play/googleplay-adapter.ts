@@ -122,7 +122,7 @@ namespace CdvPurchase {
             private _receipts: Receipt[] = [];
 
             /** The GooglePlay bridge */
-            bridge = new Bridge.Bridge();
+            bridge: Bridge.BridgeInterface = new Bridge.Bridge();
 
             /** Prevent double initialization */
             initialized = false;
@@ -182,13 +182,25 @@ namespace CdvPurchase {
                         resolve(undefined);
                     }
 
-                    const iabError = (err: string) => {
+                    const iabError = (err: string, code?: number) => {
                         this.initialized = false;
+                        // `Number(code)` normalizes both Cordova (numeric) and Capacitor (string) error codes.
+                        if (Number(code) === ErrorCode.STORE_BLOCKED) {
+                            // The Play Store is blocked by OEM restrictions; it won't unblock,
+                            // so report the error and resolve without retrying.
+                            const error = playStoreError(ErrorCode.STORE_BLOCKED, "Init failed - " + err, null);
+                            this.context.error(error);
+                            resolve(error);
+                            return;
+                        }
                         this.context.error(playStoreError(ErrorCode.SETUP, "Init failed - " + err, null));
-                        this.retry.retry(() => this.initialize());
+                        // Retry the native setup itself: initialize() would only return
+                        // this pending promise, and the store would never become ready.
+                        this.retry.retry(setup);
                     }
 
-                    this.bridge.init(iabReady, iabError, iabOptions);
+                    const setup = () => this.bridge.init(iabReady, iabError, iabOptions);
+                    setup();
                 });
             }
 
@@ -280,20 +292,21 @@ namespace CdvPurchase {
                     if (!firstProduct)
                         return resolve(playStoreError(ErrorCode.FINISH, 'Cannot finish a transaction with no product', null));
 
-                    const product = this._products.getProduct(firstProduct.id);
-                    if (!product)
-                        return resolve(playStoreError(ErrorCode.FINISH, 'Cannot finish transaction, unknown product ' + firstProduct.id, firstProduct.id));
+                    const productId = firstProduct.id;
+                    const productType = this.productType(productId);
+                    if (!productType)
+                        return resolve(playStoreError(ErrorCode.FINISH, 'Cannot finish transaction, unknown product ' + productId, productId));
 
                     const receipt = this._receipts.find(r => r.hasTransaction(transaction));
                     if (!receipt)
-                        return resolve(playStoreError(ErrorCode.FINISH, 'Cannot finish transaction, linked receipt not found.', product.id));
+                        return resolve(playStoreError(ErrorCode.FINISH, 'Cannot finish transaction, linked receipt not found.', productId));
 
                     if (!receipt.purchaseToken)
-                        return resolve(playStoreError(ErrorCode.FINISH, 'Cannot finish transaction, linked receipt contains no purchaseToken.', product.id));
+                        return resolve(playStoreError(ErrorCode.FINISH, 'Cannot finish transaction, linked receipt contains no purchaseToken.', productId));
 
-                    const onFailure = (message: string, code?: ErrorCode) => resolve(playStoreError(code || ErrorCode.UNKNOWN, message, product.id));
+                    const onFailure = (message: string, code?: ErrorCode) => resolve(playStoreError(code || ErrorCode.UNKNOWN, message, productId));
 
-                    if (product.type === ProductType.NON_RENEWING_SUBSCRIPTION || product.type === ProductType.CONSUMABLE) {
+                    if (productType === ProductType.NON_RENEWING_SUBSCRIPTION || productType === ProductType.CONSUMABLE) {
                         if (!transaction.isConsumed)
                             return this.bridge.consumePurchase(onSuccess, onFailure, receipt.purchaseToken);
                     }
@@ -382,32 +395,58 @@ namespace CdvPurchase {
             }
 
             /**
-             * Called when the platform reports some purchases
+             * Called when the platform refreshes the purchase inventory
+             *
+             * @param failedProductTypes - Product types whose query failed: their purchases are unknown, not removed.
+             * @param failureMessage - Why those queries failed.
              */
-            onSetPurchases(purchases: Bridge.Purchase[]): void {
+            onSetPurchases(purchases: Bridge.Purchase[], failedProductTypes?: Bridge.QueryProductType[], failureMessage?: string): void {
                 this.log.debug("onSetPurchases: " + JSON.stringify(purchases));
+                const failedTypes = failedProductTypes ?? [];
+
+                // Reconcile removed purchases when the platform refreshes the inventory.
+                // After a partial query, only receipts of a type that was loaded can be reconciled.
+                const removedReceipts = this.receipts.filter(r => !purchases.find(p => p.purchaseToken === r.purchaseToken)
+                    && (failedTypes.length === 0 || this.wasQueried(r, failedTypes)));
+                if (removedReceipts.length > 0) {
+                    this.log.debug("Removed purchases: " + removedReceipts.map(r => r.purchaseToken).join(', '));
+                    removedReceipts.forEach(receipt => receipt.removed());
+                    this.context.listener.receiptsUpdated(Platform.GOOGLE_PLAY, removedReceipts);
+                }
+
                 this.onPurchasesUpdated(purchases);
                 this.context.listener.receiptsReady(Platform.GOOGLE_PLAY);
                 
                 // Schedule refreshes for subscriptions without expiration dates
                 this.scheduleRefreshesForSubscriptions(purchases);
+
+                if (failedTypes.length > 0) {
+                    const message = `Google Play couldn't load the ${failedTypes.join(' and ')} purchases`
+                        + (failureMessage ? ` (${failureMessage.trim()})` : '')
+                        + '. The other purchases were loaded; known purchases of the failed type are kept.';
+                    this.log.warn(message);
+                    this.context.error(playStoreError(ErrorCode.LOAD_RECEIPTS, message, null));
+                }
+            }
+
+            /** True if the receipt's product type was loaded, i.e. isn't one of the failed types. */
+            private wasQueried(receipt: Receipt, failedTypes: Bridge.QueryProductType[]): boolean {
+                const productId = receipt.transactions[0]?.products[0]?.id;
+                const type = productId ? this.productType(productId) : undefined;
+                if (!type) return false; // unknown type: can't tell, keep it
+                const queryType: Bridge.QueryProductType = type === ProductType.PAID_SUBSCRIPTION ? 'subs' : 'inapp';
+                return failedTypes.indexOf(queryType) < 0;
             }
 
             /**
              * Called when the platform reports updates for some purchases
              * 
-             * Notice that purchases can be removed from the array, we should handle that so they stop
-             * being "owned" by the user.
+             * Live billing events can contain only the changed purchases, so an omitted
+             * purchase does not indicate removal.
              */
             onPurchasesUpdated(purchases: Bridge.Purchase[]): void {
                 this.log.debug("onPurchaseUpdated: " + purchases.map(p => p.orderId).join(', '));
                 // GooglePlay generates one receipt for each purchase
-
-                const removedReceipts = this.receipts.filter(r => !purchases.find(p => p.purchaseToken === r.purchaseToken));
-                if (removedReceipts.length > 0) {
-                    this.log.debug("Removed purchases: " + removedReceipts.map(r => r.purchaseToken).join(', '));
-                    removedReceipts.forEach(receipt => receipt.removed());
-                }
 
                 purchases.forEach(purchase => {
                     const existingReceipt = this.receipts.find(r => r.purchaseToken === purchase.purchaseToken);
@@ -476,11 +515,20 @@ namespace CdvPurchase {
 
             /** @inheritDoc */
             async order(offer: GOffer, additionalData: CdvPurchase.AdditionalData): Promise<IError | undefined> {
+                warnIfDeprecatedAdditionalUsername(this.log, additionalData);
+                additionalData = withObfuscatedAccountId(additionalData, this.context);
                 return new Promise(resolve => {
                     this.log.info("Order - " + JSON.stringify(offer));
                     const buySuccess = () => resolve(undefined);
                     const buyFailed = (message: string, code?: ErrorCode): void => {
                         this.log.warn('Order failed: ' + JSON.stringify({message, code}));
+                        // `Number(code)` normalizes both Cordova (numeric) and Capacitor (string) error codes.
+                        if (Number(code) === ErrorCode.STORE_BLOCKED) {
+                            // The Play Store is blocked by OEM restrictions; resolve with the
+                            // blocked-store error immediately.
+                            resolve(playStoreError(ErrorCode.STORE_BLOCKED, message, offer.productId));
+                            return;
+                        }
                         resolve(playStoreError(code ?? ErrorCode.UNKNOWN, message, offer.productId));
                     };
                     if (offer.productType === ProductType.PAID_SUBSCRIPTION) {
@@ -497,7 +545,8 @@ namespace CdvPurchase {
                         this.bridge.subscribe(buySuccess, buyFailed, idAndToken, additionalData);
                     }
                     else {
-                        this.bridge.buy(buySuccess, buyFailed, offer.productId, additionalData);
+                        const idAndToken = 'token' in offer && offer.token ? offer.productId + '@' + offer.token : offer.productId;
+                        this.bridge.buy(buySuccess, buyFailed, idAndToken, additionalData);
                     }
                 });
             }
@@ -526,6 +575,15 @@ namespace CdvPurchase {
             }
 
             /**
+             * Type of a product, from the products loaded from Google Play or, when Google Play
+             * didn't return it (e.g. an inactive legacy product), from its registration.
+             */
+            private productType(productId: string): ProductType | undefined {
+                return this._products.getProduct(productId)?.type
+                    ?? this.context.registeredProducts.find(Platform.GOOGLE_PLAY, productId)?.type;
+            }
+
+            /**
              * Prepare for receipt validation
              */
             async receiptValidationBody(receipt: Receipt): Promise<Validator.Request.Body | undefined> {
@@ -534,12 +592,19 @@ namespace CdvPurchase {
                 const productId = transaction.products[0]?.id;
                 if (!productId) return;
                 const product = this._products.getProduct(productId);
-                if (!product) return;
+                const type = this.productType(productId);
+                if (!type) {
+                    this.log.warn(`Cannot validate a purchase of "${productId}": the product is not registered. Add it with store.register().`);
+                    return;
+                }
+                if (!product) {
+                    this.log.info(`Google Play didn't return "${productId}", validating it with its registered type (${type}).`);
+                }
                 const purchase = transaction.nativePurchase;
                 return {
                     id: productId,
-                    type: product.type,
-                    offers: product.offers,
+                    type,
+                    offers: product?.offers,
                     products: this._products.products,
                     transaction: {
                         type: Platform.GOOGLE_PLAY,
@@ -585,6 +650,17 @@ namespace CdvPurchase {
                 return;
             }
 
+            async getStorefront(): Promise<string | undefined> {
+                return new Promise((resolve) => {
+                    this.bridge.getStorefront((countryCode: string) => {
+                        resolve(countryCode || undefined);
+                    }, (message: string) => {
+                        this.log.warn('getStorefront failed: ' + message);
+                        resolve(undefined);
+                    });
+                });
+            }
+
             checkSupport(functionality: PlatformFunctionality): boolean {
                 const supported: PlatformFunctionality[] = [
                     'order', 'manageBilling', 'manageSubscriptions'
@@ -600,6 +676,36 @@ namespace CdvPurchase {
                     });
                 });
             }
+        }
+
+        let deprecatedAdditionalUsernameNoticed = false;
+        function warnIfDeprecatedAdditionalUsername(log: Logger, additionalData: CdvPurchase.AdditionalData | undefined) {
+            // Bracket access avoids the @deprecated read warning on the field.
+            if (!additionalData || !(additionalData as { [k: string]: any })['applicationUsername']) return;
+            if (deprecatedAdditionalUsernameNoticed) return;
+            deprecatedAdditionalUsernameNoticed = true;
+            log.warn('additionalData.applicationUsername is deprecated and ignored. Set store.applicationUsername instead.');
+        }
+
+        /**
+         * Return a copy of `additionalData` with `googlePlay.accountId` populated
+         * from `store.applicationUsername` when not already provided by the caller.
+         * Never mutates the input.
+         *
+         * Fork behavior (cordova-plugin-purchase-v2): the username (the UUID from
+         * userIdToUUID) is passed as-is, not hashed, so the server can map
+         * obfuscatedExternalAccountId back to a user. Max 64 chars (Google limit).
+         */
+        function withObfuscatedAccountId(additionalData: CdvPurchase.AdditionalData | undefined, context: Internal.AdapterContext): CdvPurchase.AdditionalData {
+            const next: CdvPurchase.AdditionalData = { ...(additionalData ?? {}) };
+            next.googlePlay = { ...(additionalData?.googlePlay ?? {}) };
+            if (!next.googlePlay.accountId) {
+                const username = context.getApplicationUsername();
+                if (username) {
+                    next.googlePlay.accountId = username;
+                }
+            }
+            return next;
         }
 
         function playStoreError(code: ErrorCode, message: string, productId: string | null) {

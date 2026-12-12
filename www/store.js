@@ -78,6 +78,8 @@ var CdvPurchase;
         ErrorCode[ErrorCode["INVALID_SIGNATURE"] = ERROR_CODES_BASE + 31] = "INVALID_SIGNATURE";
         /** Error: Parameters are missing in a payment discount. */
         ErrorCode[ErrorCode["MISSING_OFFER_PARAMS"] = ERROR_CODES_BASE + 32] = "MISSING_OFFER_PARAMS";
+        /** Error: The store is blocked (e.g. Google Play blocking purchases). */
+        ErrorCode[ErrorCode["STORE_BLOCKED"] = ERROR_CODES_BASE + 33] = "STORE_BLOCKED";
         /**
          * Server code used when a subscription expired.
          *
@@ -612,7 +614,7 @@ var CdvPurchase;
                 receipts.forEach(receipt => this.runOnReceipt(receipt, onResponse));
             }
             runOnReceipt(receipt, callback) {
-                var _a, _b;
+                var _a, _b, _c, _d, _e, _f, _g, _h;
                 return __awaiter(this, void 0, void 0, function* () {
                     if (receipt.platform === CdvPurchase.Platform.TEST) {
                         this.log.debug('Using Test Adapter mock verify function.');
@@ -637,16 +639,33 @@ var CdvPurchase;
                     const body = yield this.buildRequestBody(receipt);
                     if (!body) {
                         this.incrResponsesCounter();
+                        // Google Play only: don't fail silently, the app would wait forever for "verified" or "unverified"
+                        // (upstream 13.20, #1758). Other platforms keep the original silent behavior: on iOS the
+                        // pseudo receipt (purchases in progress) intentionally has no validation body.
+                        if (receipt.platform === CdvPurchase.Platform.GOOGLE_PLAY) {
+                            const message = 'Cannot build the receipt validation request, no request sent to the validator.';
+                            this.log.warn(`${message} Receipt: ${receipt.platform} ${(_e = (_d = (_c = receipt.transactions[0]) === null || _c === void 0 ? void 0 : _c.products[0]) === null || _d === void 0 ? void 0 : _d.id) !== null && _e !== void 0 ? _e : ''}`);
+                            this.controller.unverifiedCallbacks.trigger({ receipt, payload: {
+                                    ok: false,
+                                    code: CdvPurchase.ErrorCode.VERIFICATION_FAILED,
+                                    message,
+                                } }, 'no_request_body');
+                        }
                         return;
                     }
                     if (typeof this.controller.validator === 'function')
                         return this.runValidatorFunction(this.controller.validator, receipt, body, callback);
-                    const target = typeof this.controller.validator === 'string'
+                    const configuredTarget = typeof this.controller.validator === 'string'
                         ? {
                             url: this.controller.validator,
                             timeout: 20000, // validation request will timeout after 20 seconds by default
                         }
                         : this.controller.validator;
+                    // Fresh headers on every request (e.g. Authorization: Bearer <token>).
+                    // Never mutate the configured target: it may be the app's own store.validator object.
+                    const dynamicHeaders = yield ((_g = (_f = this.controller).getRequestHeaders) === null || _g === void 0 ? void 0 : _g.call(_f));
+                    const target = dynamicHeaders
+                        ? Object.assign(Object.assign({}, configuredTarget), { headers: Object.assign(Object.assign({}, ((_h = configuredTarget.headers) !== null && _h !== void 0 ? _h : {})), dynamicHeaders) }) : configuredTarget;
                     return this.runValidatorRequest(target, receipt, body, callback);
                 });
             }
@@ -1497,7 +1516,14 @@ var CdvPurchase;
     /**
      * Current release number of the plugin.
      */
-    CdvPurchase.PLUGIN_VERSION = '3.3.3';
+    CdvPurchase.PLUGIN_VERSION = '3.3.4';
+    /**
+     * Normalize the `headers` entry of the production/sandbox options.
+     * A function is used as-is; a plain object is wrapped (it will not refresh).
+     */
+    function toRequestHeadersFunction(headers) {
+        return typeof headers === 'function' ? headers : () => headers;
+    }
     /**
      * Entry class of the plugin.
      */
@@ -1594,6 +1620,7 @@ var CdvPurchase;
             this._validator = new CdvPurchase.Internal.Validator({
                 adapters: this.adapters,
                 getApplicationUsername: this.getApplicationUsername.bind(this),
+                getRequestHeaders: () => store.resolveRequestHeaders(),
                 get localReceipts() { return store.localReceipts; },
                 get validator() { return store.validator; },
                 get validator_privacy_policy() { return store.validator_privacy_policy; },
@@ -1681,6 +1708,29 @@ var CdvPurchase;
                 hex.substring(12, 16) + '-' +
                 hex.substring(16, 20) + '-' +
                 hex.substring(20, 32);
+        }
+        /**
+         * Call {@link Store.requestHeaders} and return its headers.
+         *
+         * Returns undefined when no function is set, or when it fails (logged as a warning):
+         * the request is then sent without those headers, so the server can reject it.
+         *
+         * @internal
+         */
+        resolveRequestHeaders() {
+            var _a;
+            return __awaiter(this, void 0, void 0, function* () {
+                if (!this.requestHeaders)
+                    return undefined;
+                try {
+                    const headers = yield this.requestHeaders();
+                    return headers !== null && headers !== void 0 ? headers : undefined;
+                }
+                catch (err) {
+                    this.log.warn('requestHeaders() failed, sending the request without them: ' + ((_a = err === null || err === void 0 ? void 0 : err.message) !== null && _a !== void 0 ? _a : err));
+                    return undefined;
+                }
+            });
         }
         /**
          * Register a product.
@@ -2177,7 +2227,8 @@ var CdvPurchase;
          * set during `initialize()` from platform options (e.g. `options.production.apple.restore`).
          *
          * @param options.userId           The current user's ID.
-         * @param options.headers          Optional extra headers for the fetch request.
+         * @param options.headers          Optional extra headers for the fetch request. Merged over the
+         *                                 headers from {@link Store.requestHeaders} (these win).
          * @param options.onStart          Called when the restore process begins.
          * @param options.onSuccess        Called with the server response on success.
          * @param options.onError          Called with an error message string on failure.
@@ -2267,7 +2318,7 @@ var CdvPurchase;
                 try {
                     const resp = yield fetch(this.restoreUrl, {
                         method: 'POST',
-                        headers: Object.assign({ 'Content-Type': 'application/json' }, options.headers || {}),
+                        headers: Object.assign({ 'Content-Type': 'application/json' }, (yield this.resolveRequestHeaders()) || {}, options.headers || {}),
                         body: JSON.stringify(body),
                     });
                     const result = yield resp.json();
@@ -2479,14 +2530,14 @@ var CdvPurchase;
          * passed to initialize().
          *
          * Each PlatformWithOptions entry may include `production` and/or `sandbox`
-         * keys with `{ validator: string, restore?: string }`.
+         * keys with `{ validator: string, restore?: string, headers?: RequestHeadersFunction }`.
          *
          * Supports both flat and nested structures:
          * - Flat:   `options.production.validator`
          * - Nested: `options.production.apple.validator` / `options.production.google.validator`
          *
          * The method picks the one matching the detected environment (and platform
-         * for nested) and sets `store.validator` and `store.restoreUrl`.
+         * for nested) and sets `store.validator`, `store.restoreUrl` and `store.requestHeaders`.
          *
          * In sandbox mode, `minTimeBetweenUpdates` is also set to 0.
          *
@@ -2514,6 +2565,10 @@ var CdvPurchase;
                         this.restoreUrl = nested.restore;
                         this.log.info('restoreUrl set from options.' + env + '.' + platformKey + '.restore: ' + this.restoreUrl);
                     }
+                    if (nested.headers) {
+                        this.requestHeaders = toRequestHeadersFunction(nested.headers);
+                        this.log.info('requestHeaders set from options.' + env + '.' + platformKey + '.headers');
+                    }
                 }
                 // Flat structure fallback (e.g. options.production.validator)
                 if (!this.validator && envOpts.validator) {
@@ -2523,6 +2578,10 @@ var CdvPurchase;
                 if (!this.restoreUrl && envOpts.restore) {
                     this.restoreUrl = envOpts.restore;
                     this.log.info('restoreUrl set from options.' + env + '.restore: ' + this.restoreUrl);
+                }
+                if (!this.requestHeaders && envOpts.headers) {
+                    this.requestHeaders = toRequestHeadersFunction(envOpts.headers);
+                    this.log.info('requestHeaders set from options.' + env + '.headers');
                 }
             }
             if (env === 'sandbox') {
@@ -2972,25 +3031,49 @@ var CdvPurchase;
              * Find the latest transaction for a given product, from those reported by the device.
              */
             static find(localReceipts, product) {
+                var _a;
+                return (_a = LocalReceipts.findWithPlatform(localReceipts, product)) === null || _a === void 0 ? void 0 : _a.transaction;
+            }
+            /**
+             * Find the transaction for a product, and the platform of the receipt it comes from.
+             *
+             * Google Play transactions use the upstream 13.20 selection (newest known purchase date).
+             * Every other platform keeps the original cordova-plugin-purchase-v2 3.3.3 selection
+             * unchanged (iOS has been running on it in production).
+             */
+            static findWithPlatform(localReceipts, product) {
                 var _a, _b;
                 if (!product)
                     return undefined;
                 let found;
+                let foundPlatform;
                 for (const receipt of localReceipts) {
                     if (product.platform && receipt.platform !== product.platform)
                         continue;
                     for (const transaction of receipt.transactions) {
                         for (const trProducts of transaction.products) {
                             if (trProducts.id === product.id) {
-                                // No matching transaction has been found or the tested one is newer than the already found one?
-                                // Then we chose the tested one.
-                                if (!found || ((_a = transaction.purchaseDate) !== null && _a !== void 0 ? _a : 0) < ((_b = found.purchaseDate) !== null && _b !== void 0 ? _b : 1))
+                                const googlePlay = receipt.platform === CdvPurchase.Platform.GOOGLE_PLAY && foundPlatform === CdvPurchase.Platform.GOOGLE_PLAY;
+                                if (!found || (googlePlay
+                                    ? LocalReceipts.isNewerGooglePlay(transaction, found)
+                                    // No matching transaction has been found or the tested one is newer than the already found one?
+                                    // Then we chose the tested one.
+                                    : ((_a = transaction.purchaseDate) !== null && _a !== void 0 ? _a : 0) < ((_b = found.purchaseDate) !== null && _b !== void 0 ? _b : 1))) {
                                     found = transaction;
+                                    foundPlatform = receipt.platform;
+                                }
                             }
                         }
                     }
                 }
-                return found;
+                return found && foundPlatform ? { transaction: found, platform: foundPlatform } : undefined;
+            }
+            /** Google Play: select the newer known date; preserve existing ordering when either date is missing. */
+            static isNewerGooglePlay(transaction, found) {
+                var _a, _b;
+                return transaction.purchaseDate && found.purchaseDate
+                    ? transaction.purchaseDate > found.purchaseDate
+                    : ((_a = transaction.purchaseDate) !== null && _a !== void 0 ? _a : 0) < ((_b = found.purchaseDate) !== null && _b !== void 0 ? _b : 1);
             }
             /** Return true if a product is owned */
             static isOwned(localReceipts, product) {
@@ -3010,11 +3093,21 @@ var CdvPurchase;
             static canPurchase(localReceipts, product) {
                 if (!product)
                     return false;
-                const transaction = LocalReceipts.find(localReceipts, product);
-                if (!transaction)
+                const entry = LocalReceipts.findWithPlatform(localReceipts, product);
+                if (!entry)
                     return true;
+                const transaction = entry.transaction;
                 if (transaction.isConsumed)
                     return true;
+                if (entry.platform === CdvPurchase.Platform.GOOGLE_PLAY) {
+                    // Google Play (upstream 13.20): a pending or owned purchase can't be bought again.
+                    if (transaction.isPending)
+                        return false;
+                    if (transaction.expirationDate)
+                        return transaction.expirationDate.getTime() <= +new Date();
+                    return false;
+                }
+                // Other platforms: original 3.3.3 behavior.
                 if (transaction.expirationDate)
                     return transaction.expirationDate.getTime() <= +new Date();
                 return true;
@@ -5660,12 +5753,24 @@ var CdvPurchase;
                             }
                             resolve(undefined);
                         };
-                        const iabError = (err) => {
+                        const iabError = (err, code) => {
                             this.initialized = false;
+                            // `Number(code)` normalizes both Cordova (numeric) and Capacitor (string) error codes.
+                            if (Number(code) === CdvPurchase.ErrorCode.STORE_BLOCKED) {
+                                // The Play Store is blocked by OEM restrictions; it won't unblock,
+                                // so report the error and resolve without retrying.
+                                const error = playStoreError(CdvPurchase.ErrorCode.STORE_BLOCKED, "Init failed - " + err, null);
+                                this.context.error(error);
+                                resolve(error);
+                                return;
+                            }
                             this.context.error(playStoreError(CdvPurchase.ErrorCode.SETUP, "Init failed - " + err, null));
-                            this.retry.retry(() => this.initialize());
+                            // Retry the native setup itself: initialize() would only return
+                            // this pending promise, and the store would never become ready.
+                            this.retry.retry(setup);
                         };
-                        this.bridge.init(iabReady, iabError, iabOptions);
+                        const setup = () => this.bridge.init(iabReady, iabError, iabOptions);
+                        setup();
                     });
                 });
             }
@@ -5743,16 +5848,17 @@ var CdvPurchase;
                     const firstProduct = transaction.products[0];
                     if (!firstProduct)
                         return resolve(playStoreError(CdvPurchase.ErrorCode.FINISH, 'Cannot finish a transaction with no product', null));
-                    const product = this._products.getProduct(firstProduct.id);
-                    if (!product)
-                        return resolve(playStoreError(CdvPurchase.ErrorCode.FINISH, 'Cannot finish transaction, unknown product ' + firstProduct.id, firstProduct.id));
+                    const productId = firstProduct.id;
+                    const productType = this.productType(productId);
+                    if (!productType)
+                        return resolve(playStoreError(CdvPurchase.ErrorCode.FINISH, 'Cannot finish transaction, unknown product ' + productId, productId));
                     const receipt = this._receipts.find(r => r.hasTransaction(transaction));
                     if (!receipt)
-                        return resolve(playStoreError(CdvPurchase.ErrorCode.FINISH, 'Cannot finish transaction, linked receipt not found.', product.id));
+                        return resolve(playStoreError(CdvPurchase.ErrorCode.FINISH, 'Cannot finish transaction, linked receipt not found.', productId));
                     if (!receipt.purchaseToken)
-                        return resolve(playStoreError(CdvPurchase.ErrorCode.FINISH, 'Cannot finish transaction, linked receipt contains no purchaseToken.', product.id));
-                    const onFailure = (message, code) => resolve(playStoreError(code || CdvPurchase.ErrorCode.UNKNOWN, message, product.id));
-                    if (product.type === CdvPurchase.ProductType.NON_RENEWING_SUBSCRIPTION || product.type === CdvPurchase.ProductType.CONSUMABLE) {
+                        return resolve(playStoreError(CdvPurchase.ErrorCode.FINISH, 'Cannot finish transaction, linked receipt contains no purchaseToken.', productId));
+                    const onFailure = (message, code) => resolve(playStoreError(code || CdvPurchase.ErrorCode.UNKNOWN, message, productId));
+                    if (productType === CdvPurchase.ProductType.NON_RENEWING_SUBSCRIPTION || productType === CdvPurchase.ProductType.CONSUMABLE) {
                         if (!transaction.isConsumed)
                             return this.bridge.consumePurchase(onSuccess, onFailure, receipt.purchaseToken);
                     }
@@ -5822,29 +5928,54 @@ var CdvPurchase;
                 }
             }
             /**
-             * Called when the platform reports some purchases
+             * Called when the platform refreshes the purchase inventory
+             *
+             * @param failedProductTypes - Product types whose query failed: their purchases are unknown, not removed.
+             * @param failureMessage - Why those queries failed.
              */
-            onSetPurchases(purchases) {
+            onSetPurchases(purchases, failedProductTypes, failureMessage) {
                 this.log.debug("onSetPurchases: " + JSON.stringify(purchases));
+                const failedTypes = failedProductTypes !== null && failedProductTypes !== void 0 ? failedProductTypes : [];
+                // Reconcile removed purchases when the platform refreshes the inventory.
+                // After a partial query, only receipts of a type that was loaded can be reconciled.
+                const removedReceipts = this.receipts.filter(r => !purchases.find(p => p.purchaseToken === r.purchaseToken)
+                    && (failedTypes.length === 0 || this.wasQueried(r, failedTypes)));
+                if (removedReceipts.length > 0) {
+                    this.log.debug("Removed purchases: " + removedReceipts.map(r => r.purchaseToken).join(', '));
+                    removedReceipts.forEach(receipt => receipt.removed());
+                    this.context.listener.receiptsUpdated(CdvPurchase.Platform.GOOGLE_PLAY, removedReceipts);
+                }
                 this.onPurchasesUpdated(purchases);
                 this.context.listener.receiptsReady(CdvPurchase.Platform.GOOGLE_PLAY);
                 // Schedule refreshes for subscriptions without expiration dates
                 this.scheduleRefreshesForSubscriptions(purchases);
+                if (failedTypes.length > 0) {
+                    const message = `Google Play couldn't load the ${failedTypes.join(' and ')} purchases`
+                        + (failureMessage ? ` (${failureMessage.trim()})` : '')
+                        + '. The other purchases were loaded; known purchases of the failed type are kept.';
+                    this.log.warn(message);
+                    this.context.error(playStoreError(CdvPurchase.ErrorCode.LOAD_RECEIPTS, message, null));
+                }
+            }
+            /** True if the receipt's product type was loaded, i.e. isn't one of the failed types. */
+            wasQueried(receipt, failedTypes) {
+                var _a, _b;
+                const productId = (_b = (_a = receipt.transactions[0]) === null || _a === void 0 ? void 0 : _a.products[0]) === null || _b === void 0 ? void 0 : _b.id;
+                const type = productId ? this.productType(productId) : undefined;
+                if (!type)
+                    return false; // unknown type: can't tell, keep it
+                const queryType = type === CdvPurchase.ProductType.PAID_SUBSCRIPTION ? 'subs' : 'inapp';
+                return failedTypes.indexOf(queryType) < 0;
             }
             /**
              * Called when the platform reports updates for some purchases
              *
-             * Notice that purchases can be removed from the array, we should handle that so they stop
-             * being "owned" by the user.
+             * Live billing events can contain only the changed purchases, so an omitted
+             * purchase does not indicate removal.
              */
             onPurchasesUpdated(purchases) {
                 this.log.debug("onPurchaseUpdated: " + purchases.map(p => p.orderId).join(', '));
                 // GooglePlay generates one receipt for each purchase
-                const removedReceipts = this.receipts.filter(r => !purchases.find(p => p.purchaseToken === r.purchaseToken));
-                if (removedReceipts.length > 0) {
-                    this.log.debug("Removed purchases: " + removedReceipts.map(r => r.purchaseToken).join(', '));
-                    removedReceipts.forEach(receipt => receipt.removed());
-                }
                 purchases.forEach(purchase => {
                     var _a;
                     const existingReceipt = this.receipts.find(r => r.purchaseToken === purchase.purchaseToken);
@@ -5909,11 +6040,20 @@ var CdvPurchase;
             /** @inheritDoc */
             order(offer, additionalData) {
                 return __awaiter(this, void 0, void 0, function* () {
+                    warnIfDeprecatedAdditionalUsername(this.log, additionalData);
+                    additionalData = withObfuscatedAccountId(additionalData, this.context);
                     return new Promise(resolve => {
                         this.log.info("Order - " + JSON.stringify(offer));
                         const buySuccess = () => resolve(undefined);
                         const buyFailed = (message, code) => {
                             this.log.warn('Order failed: ' + JSON.stringify({ message, code }));
+                            // `Number(code)` normalizes both Cordova (numeric) and Capacitor (string) error codes.
+                            if (Number(code) === CdvPurchase.ErrorCode.STORE_BLOCKED) {
+                                // The Play Store is blocked by OEM restrictions; resolve with the
+                                // blocked-store error immediately.
+                                resolve(playStoreError(CdvPurchase.ErrorCode.STORE_BLOCKED, message, offer.productId));
+                                return;
+                            }
                             resolve(playStoreError(code !== null && code !== void 0 ? code : CdvPurchase.ErrorCode.UNKNOWN, message, offer.productId));
                         };
                         if (offer.productType === CdvPurchase.ProductType.PAID_SUBSCRIPTION) {
@@ -5930,7 +6070,8 @@ var CdvPurchase;
                             this.bridge.subscribe(buySuccess, buyFailed, idAndToken, additionalData);
                         }
                         else {
-                            this.bridge.buy(buySuccess, buyFailed, offer.productId, additionalData);
+                            const idAndToken = 'token' in offer && offer.token ? offer.productId + '@' + offer.token : offer.productId;
+                            this.bridge.buy(buySuccess, buyFailed, idAndToken, additionalData);
                         }
                     });
                 });
@@ -5961,6 +6102,14 @@ var CdvPurchase;
                 return oldReceipt === null || oldReceipt === void 0 ? void 0 : oldReceipt.purchaseToken;
             }
             /**
+             * Type of a product, from the products loaded from Google Play or, when Google Play
+             * didn't return it (e.g. an inactive legacy product), from its registration.
+             */
+            productType(productId) {
+                var _a, _b, _c;
+                return (_b = (_a = this._products.getProduct(productId)) === null || _a === void 0 ? void 0 : _a.type) !== null && _b !== void 0 ? _b : (_c = this.context.registeredProducts.find(CdvPurchase.Platform.GOOGLE_PLAY, productId)) === null || _c === void 0 ? void 0 : _c.type;
+            }
+            /**
              * Prepare for receipt validation
              */
             receiptValidationBody(receipt) {
@@ -5973,13 +6122,19 @@ var CdvPurchase;
                     if (!productId)
                         return;
                     const product = this._products.getProduct(productId);
-                    if (!product)
+                    const type = this.productType(productId);
+                    if (!type) {
+                        this.log.warn(`Cannot validate a purchase of "${productId}": the product is not registered. Add it with store.register().`);
                         return;
+                    }
+                    if (!product) {
+                        this.log.info(`Google Play didn't return "${productId}", validating it with its registered type (${type}).`);
+                    }
                     const purchase = transaction.nativePurchase;
                     return {
                         id: productId,
-                        type: product.type,
-                        offers: product.offers,
+                        type,
+                        offers: product === null || product === void 0 ? void 0 : product.offers,
                         products: this._products.products,
                         transaction: {
                             type: CdvPurchase.Platform.GOOGLE_PLAY,
@@ -6031,6 +6186,18 @@ var CdvPurchase;
                     return;
                 });
             }
+            getStorefront() {
+                return __awaiter(this, void 0, void 0, function* () {
+                    return new Promise((resolve) => {
+                        this.bridge.getStorefront((countryCode) => {
+                            resolve(countryCode || undefined);
+                        }, (message) => {
+                            this.log.warn('getStorefront failed: ' + message);
+                            resolve(undefined);
+                        });
+                    });
+                });
+            }
             checkSupport(functionality) {
                 const supported = [
                     'order', 'manageBilling', 'manageSubscriptions'
@@ -6053,6 +6220,37 @@ var CdvPurchase;
             PRODUCTION: 7 * 24 * 60 * 60 * 1000 + 10 * 60 * 1000, // 7 days + 10 minutes for production
         };
         GooglePlay.Adapter = Adapter;
+        let deprecatedAdditionalUsernameNoticed = false;
+        function warnIfDeprecatedAdditionalUsername(log, additionalData) {
+            // Bracket access avoids the @deprecated read warning on the field.
+            if (!additionalData || !additionalData['applicationUsername'])
+                return;
+            if (deprecatedAdditionalUsernameNoticed)
+                return;
+            deprecatedAdditionalUsernameNoticed = true;
+            log.warn('additionalData.applicationUsername is deprecated and ignored. Set store.applicationUsername instead.');
+        }
+        /**
+         * Return a copy of `additionalData` with `googlePlay.accountId` populated
+         * from `store.applicationUsername` when not already provided by the caller.
+         * Never mutates the input.
+         *
+         * Fork behavior (cordova-plugin-purchase-v2): the username (the UUID from
+         * userIdToUUID) is passed as-is, not hashed, so the server can map
+         * obfuscatedExternalAccountId back to a user. Max 64 chars (Google limit).
+         */
+        function withObfuscatedAccountId(additionalData, context) {
+            var _a;
+            const next = Object.assign({}, (additionalData !== null && additionalData !== void 0 ? additionalData : {}));
+            next.googlePlay = Object.assign({}, ((_a = additionalData === null || additionalData === void 0 ? void 0 : additionalData.googlePlay) !== null && _a !== void 0 ? _a : {}));
+            if (!next.googlePlay.accountId) {
+                const username = context.getApplicationUsername();
+                if (username) {
+                    next.googlePlay.accountId = username;
+                }
+            }
+            return next;
+        }
         function playStoreError(code, message, productId) {
             return CdvPurchase.storeError(code, message, CdvPurchase.Platform.GOOGLE_PLAY, productId);
         }
@@ -6211,7 +6409,7 @@ var CdvPurchase;
                         return;
                     }
                     if (msg.type === "setPurchases" && this.options.onSetPurchases) {
-                        this.options.onSetPurchases(msg.data.purchases);
+                        this.options.onSetPurchases(msg.data.purchases, msg.data.failedProductTypes, msg.data.failureMessage);
                     }
                     if (msg.type === "purchasesUpdated" && this.options.onPurchasesUpdated) {
                         this.options.onPurchasesUpdated(msg.data.purchases);
@@ -6279,6 +6477,12 @@ var CdvPurchase;
                 manageBilling() {
                     return window.cordova.exec(function () { }, function () { }, "InAppBillingPlugin", "manageBilling", []);
                 }
+                getStorefront(success, fail) {
+                    if (this.options.showLog) {
+                        log('getStorefront()');
+                    }
+                    return window.cordova.exec(success, errorCb(fail), "InAppBillingPlugin", "getStorefront", []);
+                }
                 launchPriceChangeConfirmationFlow(productId) {
                     return window.cordova.exec(function () { }, function () { }, "InAppBillingPlugin", "launchPriceChangeConfirmationFlow", [productId]);
                 }
@@ -6311,11 +6515,7 @@ var CdvPurchase;
                 return !!obj && obj.constructor === Object ? obj : {};
             }
             function extendAdditionalData(ad) {
-                const additionalData = ensureObject(ad === null || ad === void 0 ? void 0 : ad.googlePlay);
-                if (!additionalData.accountId && (ad === null || ad === void 0 ? void 0 : ad.applicationUsername)) {
-                    additionalData.accountId = ad.applicationUsername;
-                }
-                return additionalData;
+                return ensureObject(ad === null || ad === void 0 ? void 0 : ad.googlePlay);
             }
         })(Bridge = GooglePlay.Bridge || (GooglePlay.Bridge = {}));
     })(GooglePlay = CdvPurchase.GooglePlay || (CdvPurchase.GooglePlay = {}));
@@ -6329,9 +6529,10 @@ var CdvPurchase;
         }
         GooglePlay.GProduct = GProduct;
         class InAppOffer extends CdvPurchase.Offer {
-            constructor() {
-                super(...arguments);
+            constructor(options, decorator) {
+                super(options, decorator);
                 this.type = 'inapp';
+                this.token = options.token;
             }
         }
         GooglePlay.InAppOffer = InAppOffer;
@@ -6587,8 +6788,33 @@ var CdvPurchase;
             }
             */
             onInAppLoaded(p, vp) {
-                var _a, _b, _c, _d;
                 // console.log('iabInAppLoaded: ' + JSON.stringify(vp));
+                var _a, _b, _c, _d;
+                // v12.0 format: pricing is inside the offers array, not at the top level.
+                if (vp.offers && vp.offers.length > 0) {
+                    vp.offers.forEach((productOffer) => {
+                        const offerId = productOffer.offer_id
+                            ? vp.productId + '@' + productOffer.offer_id
+                            : vp.productId;
+                        const pricingPhases = [{
+                                price: productOffer.formatted_price,
+                                priceMicros: productOffer.price_amount_micros,
+                                currency: productOffer.price_currency_code,
+                                recurrenceMode: CdvPurchase.RecurrenceMode.NON_RECURRING,
+                            }];
+                        const existingOffer = this.getOffer(offerId);
+                        if (existingOffer) {
+                            existingOffer.pricingPhases = pricingPhases;
+                        }
+                        else {
+                            const offer = new InAppOffer({ id: offerId, product: p, pricingPhases, token: productOffer.offer_token }, this.decorator);
+                            this.offers.push(offer);
+                            p.addOffer(offer);
+                        }
+                    });
+                    return p;
+                }
+                // Legacy / v11.0 format: pricing at the top level, single offer.
                 const existingOffer = this.getOffer(vp.productId);
                 const pricingPhases = [{
                         price: (_b = (_a = vp.formatted_price) !== null && _a !== void 0 ? _a : vp.price) !== null && _b !== void 0 ? _b : `${((_c = vp.price_amount_micros) !== null && _c !== void 0 ? _c : 0) / 1000000} ${vp.price_currency_code}`,
@@ -6597,12 +6823,6 @@ var CdvPurchase;
                         recurrenceMode: CdvPurchase.RecurrenceMode.NON_RECURRING,
                     }];
                 if (existingOffer) {
-                    // state: store.VALID,
-                    // title: vp.name || trimTitle(vp.title),
-                    // description: vp.description,
-                    // currency: vp.price_currency_code || "",
-                    // price: vp.formatted_price || vp.price,
-                    // priceMicros: vp.price_amount_micros,
                     existingOffer.pricingPhases = pricingPhases;
                     p.offers = [existingOffer];
                 }
@@ -6611,15 +6831,6 @@ var CdvPurchase;
                     this.offers.push(newOffer);
                     p.offers = [newOffer];
                 }
-                // p.set({
-                //     state: store.VALID,
-                //     title: vp.name || trimTitle(vp.title),
-                //     description: vp.description,
-                //     currency: vp.price_currency_code || "",
-                //     price: vp.formatted_price || vp.price,
-                //     priceMicros: vp.price_amount_micros,
-                // });
-                // p.trigger("loaded");
                 return p;
             }
             toPaymentMode(phase) {
